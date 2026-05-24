@@ -55,6 +55,7 @@ html,body{background:var(--bg);color:var(--text);font-family:var(--font);overflo
 .badge-fade{background:#2a0f15;color:#fca5a5;border:1px solid #ef444455}
 .badge-sf{background:#350a0a;color:var(--red);border:1px solid var(--red-d)}
 .badge-sched{background:#1e1b4b;color:#a5b4fc;border:1px solid #6366f155}
+.badge-final{background:#1a1a2e;color:#94a3b8;border:1px solid #475569}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;overflow:hidden;margin-bottom:10px;cursor:pointer;transition:border-color .3s,box-shadow .3s;animation:fadeIn .3s ease}
 .card:active{transform:scale(.997)}
 .card-accent{height:2px}
@@ -148,137 +149,183 @@ let lastFetch = null, fetchError = null, isLoading = true;
 // ═══════════════════════════════════════
 // FETCH REAL SCORES FROM ESPN
 // ═══════════════════════════════════════
+function getDateStr(offsetDays) {
+  const d = new Date();
+  d.setDate(d.getDate() + offsetDays);
+  return d.getFullYear() + String(d.getMonth() + 1).padStart(2, "0") + String(d.getDate()).padStart(2, "0");
+}
+
 async function fetchAllScores() {
   const results = [];
-  const fetches = Object.entries(APIS).map(async ([sport, url]) => {
-    try {
-      const res = await fetch(url);
-      if (!res.ok) return;
-      const data = await res.json();
-      const events = data.events || [];
-      events.forEach(ev => {
-        const comp = ev.competitions?.[0];
-        if (!comp) return;
-        const status = comp.status;
-        const st = status?.type?.state; // pre, in, post
-        // Only include live (in) and upcoming today (pre)
-        if (st === "post") return; // skip finished games
+  const now = new Date();
+  const in24h = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const twoHoursAgo = new Date(now.getTime() - 2 * 60 * 60 * 1000);
+  const todayStr = getDateStr(0);
+  const tomorrowStr = getDateStr(1);
 
-        const homeTeam = comp.competitors?.find(c => c.homeAway === "home");
-        const awayTeam = comp.competitors?.find(c => c.homeAway === "away");
-        if (!homeTeam || !awayTeam) return;
+  // Fetch today AND tomorrow for each sport
+  const fetches = Object.entries(APIS).flatMap(([sport, baseUrl]) => {
+    return [todayStr, tomorrowStr].map(async (dateStr) => {
+      try {
+        const url = `${baseUrl}?dates=${dateStr}`;
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const data = await res.json();
+        const events = data.events || [];
+        events.forEach(ev => {
+          const comp = ev.competitions?.[0];
+          if (!comp) return;
+          const status = comp.status;
+          const st = status?.type?.state; // pre, in, post
 
-        const homeName = homeTeam.team?.shortDisplayName || homeTeam.team?.abbreviation || "Home";
-        const awayName = awayTeam.team?.shortDisplayName || awayTeam.team?.abbreviation || "Away";
-        const homeAbbr = homeTeam.team?.abbreviation || "";
-        const awayAbbr = awayTeam.team?.abbreviation || "";
-        const hs = parseInt(homeTeam.score) || 0;
-        const as = parseInt(awayTeam.score) || 0;
+          const homeTeam = comp.competitors?.find(c => c.homeAway === "home");
+          const awayTeam = comp.competitors?.find(c => c.homeAway === "away");
+          if (!homeTeam || !awayTeam) return;
 
-        const period = status?.period || 0;
-        const clock = status?.displayClock || "";
-        const isLive = st === "in";
-        const detail = status?.type?.shortDetail || "";
+          // Parse game time
+          const gameTime = ev.date ? new Date(ev.date) : null;
 
-        // Series info
-        const series = ev.competitions?.[0]?.series?.summary || "";
-        const headline = ev.competitions?.[0]?.notes?.[0]?.headline || "";
+          // Skip finished games older than 2 hours
+          if (st === "post" && gameTime && gameTime < twoHoursAgo) return;
 
-        // Get odds if available from ESPN
-        let hSpread = 0, hImpl = 50, aImpl = 50;
-        const odds = comp.odds?.[0];
-        if (odds) {
-          hSpread = parseFloat(odds.spread) || 0;
-          if (odds.homeTeamOdds?.winPercentage) {
-            hImpl = parseFloat(odds.homeTeamOdds.winPercentage) * 100;
-            aImpl = 100 - hImpl;
-          } else if (odds.details) {
-            // Parse spread to estimate probability
-            const sp = Math.abs(hSpread);
-            hImpl = hSpread < 0 ? 50 + sp * 2.8 : 50 - sp * 2.8;
-            hImpl = Math.max(8, Math.min(92, hImpl));
-            aImpl = 100 - hImpl;
+          // Skip upcoming games more than 24 hours out
+          if (st === "pre" && gameTime && gameTime > in24h) return;
+
+          // Deduplicate (same game might appear in today + tomorrow)
+          if (results.find(r => r.id === ev.id)) return;
+
+          const homeName = homeTeam.team?.shortDisplayName || homeTeam.team?.abbreviation || "Home";
+          const awayName = awayTeam.team?.shortDisplayName || awayTeam.team?.abbreviation || "Away";
+          const homeAbbr = homeTeam.team?.abbreviation || "";
+          const awayAbbr = awayTeam.team?.abbreviation || "";
+          const hs = parseInt(homeTeam.score) || 0;
+          const as = parseInt(awayTeam.score) || 0;
+
+          const period = status?.period || 0;
+          const clock = status?.displayClock || "";
+          const isLive = st === "in";
+          const isFinal = st === "post";
+          const detail = status?.type?.shortDetail || "";
+
+          // Series info
+          const series = ev.competitions?.[0]?.series?.summary || "";
+          const headline = ev.competitions?.[0]?.notes?.[0]?.headline || "";
+
+          // Get odds if available from ESPN
+          let hSpread = 0, hImpl = 50, aImpl = 50;
+          const odds = comp.odds?.[0];
+          if (odds) {
+            hSpread = parseFloat(odds.spread) || 0;
+            if (odds.homeTeamOdds?.winPercentage) {
+              hImpl = parseFloat(odds.homeTeamOdds.winPercentage) * 100;
+              aImpl = 100 - hImpl;
+            } else if (odds.details) {
+              const sp = Math.abs(hSpread);
+              hImpl = hSpread < 0 ? 50 + sp * 2.8 : 50 - sp * 2.8;
+              hImpl = Math.max(8, Math.min(92, hImpl));
+              aImpl = 100 - hImpl;
+            }
           }
-        }
 
-        // For live games, adjust probability based on score differential + time
-        if (isLive && (hs !== 0 || as !== 0)) {
-          const diff = hs - as;
-          let totalPeriods = sport === "NBA" || sport === "WNBA" ? 4 : sport === "NHL" ? 3 : sport === "MLB" ? 9 : 4;
-          let pctComplete = Math.min(period / totalPeriods, 1);
-          if (sport === "MLB") {
-            pctComplete = Math.min((period - 1 + 0.5) / 9, 1);
-          }
-          // More weight to score diff as game progresses
-          const diffWeight = 2.5 + pctComplete * 8;
-          hImpl = 50 + diff * diffWeight;
-          hImpl = Math.max(3, Math.min(97, hImpl));
-          aImpl = 100 - hImpl;
-          hSpread = -diff + (Math.random() - 0.5) * 2;
-        }
-
-        // For pre-game, use ESPN odds or estimate from rankings
-        if (!isLive && hImpl === 50 && aImpl === 50) {
-          // Use seed/ranking if available
-          const hRank = parseInt(homeTeam.curatedRank?.current) || 99;
-          const aRank = parseInt(awayTeam.curatedRank?.current) || 99;
-          if (hRank < 99 || aRank < 99) {
-            const rankDiff = aRank - hRank;
-            hImpl = 50 + rankDiff * 1.5;
-            hImpl = Math.max(30, Math.min(70, hImpl));
+          // For live games, adjust probability based on score differential + time
+          if (isLive && (hs !== 0 || as !== 0)) {
+            const diff = hs - as;
+            let totalPeriods = sport === "NBA" || sport === "WNBA" ? 4 : sport === "NHL" ? 3 : sport === "MLB" ? 9 : 4;
+            let pctComplete = Math.min(period / totalPeriods, 1);
+            if (sport === "MLB") {
+              pctComplete = Math.min((period - 1 + 0.5) / 9, 1);
+            }
+            const diffWeight = 2.5 + pctComplete * 8;
+            hImpl = 50 + diff * diffWeight;
+            hImpl = Math.max(3, Math.min(97, hImpl));
             aImpl = 100 - hImpl;
-          } else {
-            // Home advantage default
-            hImpl = 54;
-            aImpl = 46;
+            hSpread = -diff + (Math.random() - 0.5) * 2;
           }
-          hSpread = -(hImpl - 50) / 2.8;
-        }
 
-        const toAm = p => { const c = Math.max(.06, Math.min(.94, p / 100)); return c >= .5 ? Math.round(-100 * c / (1 - c)) : Math.round(100 * (1 - c) / c); };
+          // For finished games, set final probability
+          if (isFinal) {
+            hImpl = hs > as ? 100 : hs < as ? 0 : 50;
+            aImpl = 100 - hImpl;
+            hSpread = -(hs - as);
+          }
 
-        // Game start time
-        const startTime = ev.date ? new Date(ev.date) : null;
-        const startStr = startTime ? startTime.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : "";
+          // For pre-game, use ESPN odds or estimate
+          if (!isLive && !isFinal && hImpl === 50 && aImpl === 50) {
+            const hRank = parseInt(homeTeam.curatedRank?.current) || 99;
+            const aRank = parseInt(awayTeam.curatedRank?.current) || 99;
+            if (hRank < 99 || aRank < 99) {
+              const rankDiff = aRank - hRank;
+              hImpl = 50 + rankDiff * 1.5;
+              hImpl = Math.max(30, Math.min(70, hImpl));
+              aImpl = 100 - hImpl;
+            } else {
+              hImpl = 54;
+              aImpl = 46;
+            }
+            hSpread = -(hImpl - 50) / 2.8;
+          }
 
-        let periodLabel = "";
-        if (isLive) {
-          if (sport === "NBA" || sport === "WNBA") periodLabel = `Q${period}`;
-          else if (sport === "NHL") periodLabel = `P${period}`;
-          else if (sport === "NFL") periodLabel = `Q${period}`;
-          else if (sport === "MLB") periodLabel = detail.includes("Top") ? `T${period}` : detail.includes("Bot") || detail.includes("Bottom") ? `B${period}` : `${period}`;
-          else periodLabel = `${period}'`;
-        }
+          const toAm = p => { const c = Math.max(.06, Math.min(.94, p / 100)); return c >= .5 ? Math.round(-100 * c / (1 - c)) : Math.round(100 * (1 - c) / c); };
 
-        results.push({
-          id: ev.id,
-          sport,
-          home: homeName,
-          away: awayName,
-          homeAbbr, awayAbbr,
-          hs, as,
-          period: isLive ? periodLabel : "Scheduled",
-          clock: isLive ? (clock === "0:00" ? detail : clock) : startStr,
-          isLive,
-          hSpread,
-          hImpl, aImpl,
-          hOdds: toAm(hImpl),
-          aOdds: toAm(aImpl),
-          series: headline || series,
-          detail,
+          // Format start time with day context
+          let startStr = "";
+          if (gameTime) {
+            const isToday = gameTime.toDateString() === now.toDateString();
+            const timePart = gameTime.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+            if (isToday) {
+              startStr = timePart;
+            } else {
+              const dayPart = gameTime.toLocaleDateString([], { weekday: "short" });
+              startStr = `${dayPart} ${timePart}`;
+            }
+          }
+
+          let periodLabel = "";
+          if (isLive) {
+            if (sport === "NBA" || sport === "WNBA") periodLabel = `Q${period}`;
+            else if (sport === "NHL") periodLabel = `P${period}`;
+            else if (sport === "NFL") periodLabel = `Q${period}`;
+            else if (sport === "MLB") periodLabel = detail.includes("Top") ? `T${period}` : detail.includes("Bot") || detail.includes("Bottom") ? `B${period}` : `${period}`;
+            else periodLabel = `${period}'`;
+          } else if (isFinal) {
+            periodLabel = "Final";
+          }
+
+          results.push({
+            id: ev.id,
+            sport,
+            home: homeName,
+            away: awayName,
+            homeAbbr, awayAbbr,
+            hs, as,
+            period: isLive ? periodLabel : isFinal ? "Final" : "Scheduled",
+            clock: isLive ? (clock === "0:00" ? detail : clock) : startStr,
+            isLive,
+            isFinal,
+            hSpread,
+            hImpl, aImpl,
+            hOdds: toAm(hImpl),
+            aOdds: toAm(aImpl),
+            series: headline || series,
+            detail,
+            gameTime,
+          });
         });
-      });
-    } catch (e) {
-      console.warn(`Failed to fetch ${sport}:`, e);
-    }
+      } catch (e) {
+        console.warn(`Failed to fetch ${sport} ${dateStr}:`, e);
+      }
+    });
   });
 
   await Promise.all(fetches);
 
-  // Sort: live games first, then by start time
+  // Sort: live first, then upcoming by start time, then recent finals
   results.sort((a, b) => {
     if (a.isLive && !b.isLive) return -1;
     if (!a.isLive && b.isLive) return 1;
+    if (!a.isFinal && b.isFinal) return -1;
+    if (a.isFinal && !b.isFinal) return 1;
+    if (a.gameTime && b.gameTime) return a.gameTime - b.gameTime;
     return 0;
   });
 
@@ -294,7 +341,7 @@ async function initFromAPI() {
   try {
     const games = await fetchAllScores();
     if (games.length === 0) {
-      fetchError = "No live or upcoming games found right now. Check back later!";
+      fetchError = "No games found in the next 24 hours. Check back soon!";
       state = [];
     } else {
       fetchError = null;
@@ -331,9 +378,11 @@ async function refreshScores() {
         existing.period = fresh.period;
         existing.clock = fresh.clock;
         existing.isLive = fresh.isLive;
+        existing.isFinal = fresh.isFinal;
         existing.detail = fresh.detail;
         existing.baseHImpl = fresh.hImpl;
         existing.baseAImpl = fresh.aImpl;
+        existing.gameTime = fresh.gameTime;
       } else {
         // New game appeared
         state.push({
@@ -365,6 +414,8 @@ function tick() {
   state = state.map(g => {
     // For live games, simulate market movement around the real probability
     // For scheduled games, smaller fluctuations around pre-game line
+    // For finished games, no movement
+    if (g.isFinal) return { ...g, signal: "HOLD", edge: 0 };
     const volatility = g.isLive ? 3.2 : 0.8;
     const meanRevert = g.isLive ? 0.05 : 0.15; // pull back toward base
     const drift = (Math.random() - 0.48) * volatility + (g.baseHImpl - g.hImpl) * meanRevert;
@@ -454,23 +505,34 @@ function render() {
   const sports = ["ALL", ...new Set(state.map(g => g.sport))];
   const filtered = filter === "ALL" ? state : state.filter(g => g.sport === filter);
   const sorted = [...filtered].sort((a, b) => {
-    // Live games always first
-    if (a.isLive && !b.isLive) return -1;
-    if (!a.isLive && b.isLive) return 1;
-    if (sortBy === "signal") { const o = { "STRONG BUY": 0, "BUY": 1, "HOLD": 2, "FADE": 3, "STRONG FADE": 4 }; return (o[a.signal] ?? 2) - (o[b.signal] ?? 2); }
-    if (sortBy === "edge") return Math.abs(b.edge) - Math.abs(a.edge);
-    return Math.abs(b.hRate) - Math.abs(a.hRate);
+    // Live first, then upcoming, then finals
+    const order = x => x.isLive ? 0 : x.isFinal ? 2 : 1;
+    if (order(a) !== order(b)) return order(a) - order(b);
+    // Within same group, sort by chosen method
+    if (a.isLive && b.isLive) {
+      if (sortBy === "signal") { const o = { "STRONG BUY": 0, "BUY": 1, "HOLD": 2, "FADE": 3, "STRONG FADE": 4 }; return (o[a.signal] ?? 2) - (o[b.signal] ?? 2); }
+      if (sortBy === "edge") return Math.abs(b.edge) - Math.abs(a.edge);
+      return Math.abs(b.hRate) - Math.abs(a.hRate);
+    }
+    // Upcoming: sort by start time
+    if (a.gameTime && b.gameTime) return a.gameTime - b.gameTime;
+    return 0;
   });
 
-  const buys = state.filter(g => g.signal.includes("BUY")).sort((a, b) => Math.abs(b.edge) - Math.abs(a.edge));
   const liveCount = state.filter(g => g.isLive).length;
-  const schedCount = state.filter(g => !g.isLive).length;
+  const schedCount = state.filter(g => !g.isLive && !g.isFinal).length;
+  const finalCount = state.filter(g => g.isFinal).length;
+  const buys = state.filter(g => g.signal.includes("BUY")).sort((a, b) => Math.abs(b.edge) - Math.abs(a.edge));
 
   let html = renderHeader();
 
   // Last updated
   if (lastFetch) {
-    html += `<div class="last-update">🔄 Scores updated ${lastFetch.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} · ${liveCount} live · ${schedCount} upcoming</div>`;
+    const parts = [];
+    if (liveCount) parts.push(`${liveCount} live`);
+    if (schedCount) parts.push(`${schedCount} upcoming`);
+    if (finalCount) parts.push(`${finalCount} final`);
+    html += `<div class="last-update">🔄 Updated ${lastFetch.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })} · ${parts.join(" · ")}</div>`;
   }
 
   // Best plays
@@ -514,14 +576,15 @@ function render() {
 
     // Top
     html += `<div class="card-top"><div>`;
-    html += `<div class="card-meta"><span class="card-sport">${g.sport}</span><span class="card-period">${g.isLive ? g.period + " · " + g.clock : g.clock}</span>`;
+    html += `<div class="card-meta"><span class="card-sport">${g.sport}</span><span class="card-period">${g.isLive ? g.period + " · " + g.clock : g.isFinal ? "Final" : g.clock}</span>`;
     if (g.isLive) html += bdg(g.signal);
+    else if (g.isFinal) html += `<span class="badge badge-final">FINAL</span>`;
     else html += `<span class="badge badge-sched">UPCOMING</span>`;
     html += `</div>`;
-    html += `<div class="card-matchup"><span style="color:${g.signalSide === "away" && g.signal.includes("BUY") ? "var(--green)" : "inherit"}">${g.away}</span><span class="card-at">@</span><span style="color:${g.signalSide === "home" && g.signal.includes("BUY") ? "var(--green)" : "inherit"}">${g.home}</span></div>`;
+    html += `<div class="card-matchup"><span style="color:${g.signalSide === "away" && g.signal.includes("BUY") ? "var(--green)" : g.isFinal && g.as > g.hs ? "var(--green)" : "inherit"}">${g.away}</span><span class="card-at">@</span><span style="color:${g.signalSide === "home" && g.signal.includes("BUY") ? "var(--green)" : g.isFinal && g.hs > g.as ? "var(--green)" : "inherit"}">${g.home}</span></div>`;
     if (g.series) html += `<div class="card-series">${g.series}</div>`;
     html += `</div>`;
-    if (g.isLive) html += `<div class="card-score">${g.as}–${g.hs}</div>`;
+    if (g.isLive || g.isFinal) html += `<div class="card-score" ${g.isFinal ? 'style="color:var(--muted)"' : ''}>${g.as}–${g.hs}</div>`;
     else html += `<div class="card-sched-score">${g.period}</div>`;
     html += `</div>`;
 
@@ -559,21 +622,27 @@ function render() {
           : `Sharp move decelerating. Spread ${Math.abs(g.spreadRate) > .3 ? "also reversing" : "hasn't followed"}. Consider the other side.`;
         html += `<div class="detail-text"><span class="detail-strong" style="color:${sc}">${g.signal} ${st}:</span> ${txt}</div>`;
       }
-      if (!g.isLive) {
+      if (!g.isLive && !g.isFinal) {
         html += `<div style="font-size:10px;color:var(--dim);margin-top:6px;padding-top:6px;border-top:1px solid var(--border)">📅 Pre-game lines — signals activate once the game goes live</div>`;
+      }
+      if (g.isFinal) {
+        const winner = g.hs > g.as ? g.home : g.as > g.hs ? g.away : "Tie";
+        html += `<div style="font-size:10px;color:var(--dim);margin-top:6px;padding-top:6px;border-top:1px solid var(--border)">✅ Final — ${winner} wins ${Math.max(g.as,g.hs)}–${Math.min(g.as,g.hs)}</div>`;
       }
       html += `</div>`;
     }
     html += `</div></div>`;
   });
 
-  html += `<div class="footer">Real scores via ESPN · Velocity engine updates ~2s · Tap cards to expand<br>Scores refresh every 30s · Not financial advice</div>`;
+  html += `<div class="footer">Real scores via ESPN · Today + tomorrow · Velocity updates ~2s<br>Scores refresh every 30s · Tap cards to expand · Not financial advice</div>`;
   app.innerHTML = html;
 }
 
 function renderHeader() {
   const liveCount = state.filter(g => g.isLive).length;
-  return `<div class="hdr"><div class="hdr-live"></div><h1>🦖 Gamblesaur</h1><div class="hdr-right"><span>${liveCount > 0 ? liveCount + " LIVE" : "TRACKING"}</span></div></div><div class="hdr-sub">Spread & moneyline velocity · Real scores</div>`;
+  const totalCount = state.length;
+  const statusText = liveCount > 0 ? liveCount + " LIVE" : totalCount > 0 ? "UPCOMING" : "TRACKING";
+  return `<div class="hdr"><div class="hdr-live" ${liveCount === 0 ? 'style="background:var(--dim);box-shadow:none"' : ''}></div><h1>🦖 Gamblesaur</h1><div class="hdr-right"><span>${statusText}</span></div></div><div class="hdr-sub">Spread & moneyline velocity · Real scores · Next 24hrs</div>`;
 }
 
 function renderBestFull() {
